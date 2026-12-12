@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from decimal import Decimal
 from pathlib import Path
 import re
 from typing import Literal
+
+from policy_rules import Fact, parse_fact, question_intents
 
 
 Verdict = Literal["supported", "contradicted", "unsupported"]
@@ -20,6 +21,7 @@ class ClaimResult:
     verdict: Verdict
     reason: str
     reference_quote: str | None = None
+    conflicting_quote: str | None = None
 
 
 @dataclass(frozen=True)
@@ -35,52 +37,48 @@ class Report:
     coverage: tuple[CoverageFinding, ...] | None
 
 
+@dataclass(frozen=True)
+class _PolicyEntry:
+    quote: str
+    normalized: str
+    words: set[str]
+    fact: Fact | None
+    qualifier: str | None
+
+
 LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:[-*•]|\d+[.)])[ \t]+")
-SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n[ \t]*\n")
+SENTENCE_BOUNDARY = re.compile(r"\n[ \t]*\n|(?<=[.!?])\s+")
+ABBREVIATION = re.compile(r"\b(?:e\.g\.|i\.e\.|mr\.|mrs\.|ms\.|dr\.)$", re.I)
 WORD = re.compile(r"\b(?:\d+(?:\.\d+)?|[^\W\d_]+)\b")
 STOP_WORDS = frozenset(
     "a an the i you it we they your our their this that these those "
     "is am are be was were been do does did have has had can will would should "
     "of to for in on at by from with and or as about".split()
 )
-
-COMPLEX_STATEMENT = re.compile(
-    r"\b(?:and|or|but|if|unless|except|when|while|until|before|after|"
-    r"only|either|neither|although|provided|maybe|typically|usually)\b"
+LINKED_QUALIFIER = re.compile(
+    r"^this(?: (?:rule|policy|window|offer|requirement))? "
+    r"(?:applies only|only applies|does not apply|excludes)\b"
 )
-TIME_UNIT = r"(?:(?:business|calendar) )?(?:days?|hours?|weeks?|months?|years?)"
-NUMBER = r"[0-9]+(?:\.[0-9]+)?"
-SCALAR = re.compile(
-    rf"(?P<subject>[a-z]+(?:[ -][a-z]+)* (?:is|are)) "
-    rf"(?P<currency>[$£€])?(?P<value>{NUMBER})(?P<unit> ?%| {TIME_UNIT})?"
-)
-POLARITY = re.compile(
-    r"(?P<subject>[a-z]+(?:[ -][a-z]+)* (?:is|are)) "
-    r"(?P<negation>not )?"
-    r"(?P<predicate>(?:required|allowed|eligible|available|permitted|refundable)\b[^,;:!?]*)"
-)
-
-RETURN = re.compile(r"\b(?:returns?|returned|returning)\b")
-TIMING_CUE = re.compile(
-    r"\b(?:deadline|return window)\b|"
-    r"\b(?:how long|when|how many days)\b.*\b(?:to return|can (?:i|we|you) return)\b"
-)
-RECEIPT = re.compile(r"\breceipts?\b")
-RECEIPT_CUE = re.compile(r"\b(?:need(?:s|ed)?|requir(?:e|es|ed)|must)\b")
-GENERIC_RECEIPT_QUESTION = re.compile(
-    r"(?:do (?:i|we|you) (?:still )?need (?:a|the) (?:original )?receipt|"
-    r"is (?:a|the) (?:original )?receipt required)"
-)
-DURATION = re.compile(rf"\b{NUMBER} {TIME_UNIT}\b")
-RETURN_TIMING = re.compile(
-    r"\breturn (?:window|deadline)\b|\b(?:return|returned|accepted)\b within\b"
-)
+CONFLICT_REASONS = {
+    "number": "The claim changes a stated number.",
+    "receipt": "The claim reverses the receipt requirement.",
+    "refund method": "The claim names a different refund method.",
+    "polarity": "The claim reverses a policy statement by adding or removing 'not'.",
+}
 
 
 def _sentences(text: str) -> list[str]:
     # A block boundary preserves unpunctuated bullets and lets prose wrap.
     blocks = LIST_MARKER.sub("\n\n", "\n".join(text.splitlines()))
-    sentences = (part.strip() for part in SENTENCE_BOUNDARY.split(blocks))
+    sentences = []
+    start = 0
+    for boundary in SENTENCE_BOUNDARY.finditer(blocks):
+        preceding_text = blocks[max(start, boundary.start() - 8):boundary.start()]
+        if boundary.group().count("\n") < 2 and ABBREVIATION.search(preceding_text):
+            continue
+        sentences.append(blocks[start:boundary.start()].strip())
+        start = boundary.end()
+    sentences.append(blocks[start:].strip())
     return [part for part in sentences if not part.endswith("?") and WORD.search(part)]
 
 
@@ -92,102 +90,109 @@ def _content_words(normalized: str) -> set[str]:
     return set(WORD.findall(normalized)) - STOP_WORDS
 
 
-def _conflict_reason(claim: str, reference: str) -> str | None:
-    if COMPLEX_STATEMENT.search(claim) or COMPLEX_STATEMENT.search(reference):
-        return None
-
-    claim_number = SCALAR.fullmatch(claim)
-    reference_number = SCALAR.fullmatch(reference)
-    if claim_number and reference_number:
-        fields = ("subject", "currency", "unit")
-        same_fields = all(claim_number[field] == reference_number[field] for field in fields)
-        if same_fields and Decimal(claim_number["value"]) != Decimal(reference_number["value"]):
-            return "The claim changes a stated number."
-
-    claim_polarity = POLARITY.fullmatch(claim)
-    reference_polarity = POLARITY.fullmatch(reference)
-    if claim_polarity and reference_polarity:
-        if (
-            claim_polarity["subject"] == reference_polarity["subject"]
-            and claim_polarity["predicate"] == reference_polarity["predicate"]
-            and claim_polarity["negation"] != reference_polarity["negation"]
-        ):
-            return "The claim reverses a policy statement by adding or removing 'not'."
-    return None
+def _with_qualifiers(sentences: list[str]) -> list[tuple[str, str | None]]:
+    # A qualifier is attached only when it explicitly refers to the preceding rule.
+    following = sentences[1:] + [None]
+    return [
+        (sentence, next_sentence if next_sentence and LINKED_QUALIFIER.search(_normalize(next_sentence)) else None)
+        for sentence, next_sentence in zip(sentences, following)
+    ]
 
 
-def _check_claim(
-    claim: str, policy: list[tuple[str, str, set[str]]], exact_quotes: dict[str, str]
-) -> ClaimResult:
+def _policy_entries(reference_text: str) -> list[_PolicyEntry]:
+    entries = []
+    seen = set()
+    for quote, qualifier in _with_qualifiers(_sentences(reference_text)):
+        normalized = _normalize(quote)
+        key = normalized, _normalize(qualifier) if qualifier else None
+        if key not in seen:
+            entries.append(_PolicyEntry(quote, normalized, _content_words(normalized), parse_fact(normalized), qualifier))
+            seen.add(key)
+    return entries
+
+
+def _quote(entry: _PolicyEntry) -> str:
+    return f"{entry.quote} {entry.qualifier}" if entry.qualifier else entry.quote
+
+
+def _closest_entry(claim: str, policy: list[_PolicyEntry]) -> _PolicyEntry | None:
+    claim_words = _content_words(claim)
+    best_score = (0, 0, 0)
+    best = None
+    for entry in policy:
+        shared = claim_words & entry.words
+        # Shared words about the subject matter outrank shared numbers alone.
+        score = (sum(word[0].isalpha() for word in shared), len(shared), -len(claim_words | entry.words))
+        if score > best_score:
+            best_score, best = score, entry
+    return best
+
+
+def _check_claim(claim: str, answer_qualifier: str | None, policy: list[_PolicyEntry]) -> ClaimResult:
     normalized = _normalize(claim)
-    if normalized in exact_quotes:
-        return ClaimResult(claim, "supported", "Matches the policy wording.", exact_quotes[normalized])
     if not policy:
         return ClaimResult(claim, "unsupported", "No reference text was supplied.")
 
-    claim_words = _content_words(normalized)
-    closest_quote = None
-    best_overlap = 0
-    for quote, policy_text, policy_words in policy:
-        conflict = _conflict_reason(normalized, policy_text)
-        if conflict:
-            return ClaimResult(claim, "contradicted", conflict, quote)
-        overlap = len(claim_words & policy_words)
-        if overlap > best_overlap:
-            best_overlap = overlap
-            closest_quote = quote
+    fact = parse_fact(normalized)
+    matches, opposing = [], []
+    for entry in policy:
+        if entry.normalized == normalized or (fact is not None and fact == entry.fact):
+            matches.append(entry)
+        elif fact and entry.fact and fact.key == entry.fact.key and not entry.qualifier:
+            opposing.append(entry)
 
-    if closest_quote is not None:
-        return ClaimResult(claim, "unsupported", "Related wording only.", closest_quote)
+    eligible = [
+        entry for entry in matches
+        if not entry.qualifier or (answer_qualifier and _normalize(answer_qualifier) == _normalize(entry.qualifier))
+    ]
+    if matches and not eligible:
+        return ClaimResult(claim, "unsupported", "The answer drops a condition from the policy.", _quote(matches[0]))
+
+    if opposing and any(entry.fact and entry.fact.value != opposing[0].fact.value for entry in opposing[1:]):
+        first = opposing[0]
+        different = next(entry for entry in opposing[1:] if entry.fact.value != first.fact.value)
+        return ClaimResult(claim, "unsupported", "The policy gives conflicting values.", _quote(first), _quote(different))
+    if eligible:
+        entry = min(eligible, key=lambda candidate: candidate.normalized != normalized)
+        if opposing and not entry.qualifier:
+            return ClaimResult(claim, "unsupported", "The policy gives conflicting values.", _quote(entry), _quote(opposing[0]))
+        reason = "Matches the policy wording." if entry.normalized == normalized else "Matches the policy fact."
+        return ClaimResult(claim, "supported", reason, _quote(entry))
+    if opposing:
+        return ClaimResult(claim, "contradicted", CONFLICT_REASONS[fact.key[0]], _quote(opposing[0]))
+
+    closest = _closest_entry(normalized, policy)
+    if closest is not None:
+        return ClaimResult(claim, "unsupported", "Related wording only.", _quote(closest))
     return ClaimResult(claim, "unsupported", "Off topic by word overlap.")
 
 
 def _check_coverage(
-    question: str, policy: dict[str, str], claims: tuple[ClaimResult, ...]
+    question: str, policy: list[_PolicyEntry], claims: tuple[ClaimResult, ...]
 ) -> tuple[CoverageFinding, ...]:
-    # Scope intent cues to each part of a question so they do not mix across requests.
-    parts = [part.strip() for part in re.split(r"[.!?;]+|\band\b", _normalize(question))]
-    candidates: dict[str, list[str]] = {}
-    if any(RETURN.search(part) and TIMING_CUE.search(part) for part in parts):
-        candidates["return timing"] = [
-            quote for sentence, quote in policy.items()
-            if RETURN.search(sentence) and RETURN_TIMING.search(sentence) and DURATION.search(sentence)
-        ]
-    if any(
-        (RETURN.search(part) and RECEIPT.search(part) and RECEIPT_CUE.search(part))
-        or GENERIC_RECEIPT_QUESTION.fullmatch(part)
-        for part in parts
-    ):
-        candidates["receipt requirement"] = [
-            quote for sentence, quote in policy.items()
-            if RETURN.search(sentence) and RECEIPT.search(sentence)
-            and (RECEIPT_CUE.search(sentence) or "optional" in _content_words(sentence))
-        ]
-
     findings = []
-    for intent, quotes in candidates.items():
-        if len(quotes) != 1:
+    for intent in question_intents(_normalize(question)):
+        entries = [entry for entry in policy if entry.fact and entry.fact.intent == intent]
+        facts = {entry.fact for entry in entries}
+        if len(facts) != 1 or any(entry.qualifier for entry in entries):
             findings.append(CoverageFinding(intent, "unclear"))
             continue
-        quote = quotes[0]
-        verdicts = {claim.verdict for claim in claims if claim.reference_quote == quote}
+        quotes = {entry.quote for entry in entries}
+        verdicts = {claim.verdict for claim in claims if claim.reference_quote in quotes}
         status: CoverageStatus = "potentially missing"
-        if "supported" in verdicts:
-            status = "covered"
-        elif "contradicted" in verdicts:
+        if "contradicted" in verdicts:
             status = "answered incorrectly"
-        findings.append(CoverageFinding(intent, status, quote))
+        elif "supported" in verdicts:
+            status = "covered"
+        findings.append(CoverageFinding(intent, status, entries[0].quote))
     return tuple(findings)
 
 
 def check_answer(reference_text: str, answer_text: str, *, question: str | None = None) -> Report:
     """Return a verdict per claim and optionally check coverage of the question."""
-    quotes: dict[str, str] = {}
-    for sentence in _sentences(reference_text):
-        quotes.setdefault(_normalize(sentence), sentence)
-    policy = [(quote, normalized, _content_words(normalized)) for normalized, quote in quotes.items()]
-    claims = tuple(_check_claim(sentence, policy, quotes) for sentence in _sentences(answer_text))
-    coverage = _check_coverage(question, quotes, claims) if question is not None else None
+    policy = _policy_entries(reference_text)
+    claims = tuple(_check_claim(sentence, qualifier, policy) for sentence, qualifier in _with_qualifiers(_sentences(answer_text)))
+    coverage = _check_coverage(question, policy, claims) if question is not None else None
     return Report(claims, coverage)
 
 
@@ -213,8 +218,14 @@ def main() -> None:
         print(f"{number}. [{claim.verdict.upper()}] {claim.text}")
         print(f"   {claim.reason}")
         if claim.reference_quote is not None:
-            label = "Closest policy text" if claim.verdict == "unsupported" else "Policy evidence"
+            label = "Policy evidence"
+            if claim.conflicting_quote:
+                label = "First policy statement"
+            elif claim.verdict == "unsupported":
+                label = "Closest policy text"
             print(f"   {label} | {claim.reference_quote}")
+        if claim.conflicting_quote:
+            print(f"   Conflicting policy statement | {claim.conflicting_quote}")
 
     if report.coverage is not None:
         print("\nQuestion coverage")

@@ -1,6 +1,7 @@
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from checker import check_answer
@@ -9,6 +10,7 @@ from checker import check_answer
 ROOT = Path(__file__).resolve().parent
 EXAMPLES = ROOT / "examples"
 WINDOW = "The return window is 30 days."
+PARAPHRASED_WINDOW = "You have thirty days to return your item."
 RECEIPT = "A receipt is required for returns."
 QUESTION = "How long do I have to return it, and do I need a receipt?"
 
@@ -20,7 +22,7 @@ class CheckerTests(unittest.TestCase):
             ("supported", [(RECEIPT, "supported", RECEIPT)]),
             ("unsupported", [("Returns include a prepaid shipping label.", "unsupported", RECEIPT)]),
             ("mixed", [
-                (WINDOW, "supported", WINDOW),
+                (PARAPHRASED_WINDOW, "supported", WINDOW),
                 ("Returns include a prepaid shipping label.", "unsupported", RECEIPT),
             ]),
             ("contradiction", [("The return window is 60 days.", "contradicted", WINDOW)]),
@@ -112,7 +114,7 @@ class CheckerTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertIn("1. [SUPPORTED] The return window is 30 days.", result.stdout)
+        self.assertIn(f"1. [SUPPORTED] {PARAPHRASED_WINDOW}", result.stdout)
         self.assertIn("2. [UNSUPPORTED] Returns include a prepaid shipping label.", result.stdout)
         self.assertIn("[POTENTIALLY MISSING] receipt requirement", result.stdout)
 
@@ -123,6 +125,119 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("Could not read reference file", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_equivalent_values_and_phrasing(self):
+        cases = (
+            (WINDOW, PARAPHRASED_WINDOW),
+            ("The return window is 21 days.", "You have twenty-one days to return it."),
+            ("The return window is 30 days after delivery.", "You have thirty days after delivery to return it."),
+            ("The return window is 30 days after delivery.", "You have thirty days to return it after delivery."),
+            ("The service fee is $1,250.50.", "The service fee is $ 1250.5."),
+            ("The discount is 10%.", "The discount is ten percent."),
+            ("The return window is 1 day.", "The return window is 1.0 days."),
+            (RECEIPT, "You must have a receipt to return an item."),
+            ("A receipt is optional for returns.", "You don't need a receipt to return an item."),
+            ("Refills are not allowed.", "Refills aren’t allowed."),
+            ("The refund method is the original payment method.", "The refund method is original payment method."),
+        )
+        for reference, answer in cases:
+            with self.subTest(reference=reference, answer=answer):
+                claim, = check_answer(reference, answer).claims
+                self.assertEqual((claim.verdict, claim.reference_quote), ("supported", reference))
+
+    def test_structured_conflicts_and_scope(self):
+        cases = (
+            (WINDOW, "You have ninety days to return your item.", "contradicted"),
+            ("The return window is 30 days after delivery.",
+             "You have sixty days to return it after delivery.", "contradicted"),
+            ("The return window is 30 days after delivery.",
+             "You have sixty days to return it after purchase.", "unsupported"),
+            ("The return window is 30 days after delivery.", PARAPHRASED_WINDOW, "unsupported"),
+            ("Refunds are processed within 5 business days.",
+             "Refunds are processed within seven business days.", "contradicted"),
+            ("Refunds are processed within 5 business days.",
+             "Refunds are processed within seven calendar days.", "unsupported"),
+            ("The restocking fee is $2,500.", "The restocking fee is $250.", "contradicted"),
+            ("The discount is 10%.", "The discount is twenty percent.", "contradicted"),
+            ("The refund method is store credit.", "The refund method is cash.", "contradicted"),
+            (RECEIPT, "You don’t need a receipt to return it.", "contradicted"),
+            (RECEIPT, "A digital receipt is required for returns.", "unsupported"),
+            ("Refills are allowed.", "Refills aren’t allowed.", "contradicted"),
+            ("The restocking fee is up to $5.", "The restocking fee is $5.", "unsupported"),
+            ("The return window is 30 days for unopened items.", WINDOW, "unsupported"),
+            ("The return window is 30 days after delivery.",
+             "You have thirty days after delivery to return it after purchase.", "unsupported"),
+        )
+        for reference, answer, verdict in cases:
+            with self.subTest(reference=reference, answer=answer):
+                claim, = check_answer(reference, answer).claims
+                self.assertEqual((claim.verdict, claim.reference_quote), (verdict, reference))
+
+    def test_qualifiers_and_inconsistent_policy(self):
+        condition = "This rule applies only to unopened items."
+        reference = f"{WINDOW} {condition}"
+        question = "How long do I have to return it?"
+        report = check_answer(reference, PARAPHRASED_WINDOW, question=question)
+        claim, = report.claims
+        self.assertEqual((claim.verdict, claim.reference_quote), ("unsupported", reference))
+        self.assertIn("drops a condition", claim.reason)
+        self.assertEqual(report.coverage[0].status, "unclear")
+
+        report = check_answer(reference, f"{PARAPHRASED_WINDOW} {condition}")
+        self.assertEqual([claim.verdict for claim in report.claims], ["supported", "supported"])
+        self.assertEqual(report.claims[0].reference_quote, reference)
+
+        alternate = "The return window is 60 days."
+        for answer in (WINDOW, PARAPHRASED_WINDOW, "The return window is 90 days."):
+            with self.subTest(answer=answer):
+                claim, = check_answer(f"{WINDOW} {alternate}", answer).claims
+                self.assertEqual(claim.verdict, "unsupported")
+                self.assertIn("conflicting values", claim.reason)
+                self.assertEqual({claim.reference_quote, claim.conflicting_quote}, {WINDOW, alternate})
+
+    def test_additional_question_intents(self):
+        fee = "The restocking fee is $5."
+        refund_time = "Refunds are processed within five business days."
+        method = "The refund method is the original payment method."
+        reference = f"{WINDOW} {fee} {refund_time} {method}"
+        cases = (
+            ("Is there a fee for returning an item?", "The restocking fee is $5.00.",
+             [("return fee", "covered", fee)]),
+            ("When will I get my refund and how will I receive my refund?", WINDOW,
+             [("refund timing", "potentially missing", refund_time), ("refund method", "potentially missing", method)]),
+            ("How many days until I get a refund?", "Refunds are processed within seven business days.",
+             [("refund timing", "answered incorrectly", refund_time)]),
+            ("Is my refund issued as store credit?", "The refund method is store credit.",
+             [("refund method", "answered incorrectly", method)]),
+            ("What is the refund policy?", "", []),
+        )
+        for question, answer, expected in cases:
+            with self.subTest(question=question):
+                report = check_answer(reference, answer, question=question)
+                self.assertEqual([(item.intent, item.status, item.reference_quote) for item in report.coverage], expected)
+
+    def test_splitting_and_evidence_ranking(self):
+        sentence = "A receipt can be printed, e.g. from your order history."
+        report = check_answer(f"{sentence} {WINDOW}", f"1. {sentence}\n* {WINDOW}\n2) Is that clear?")
+        self.assertEqual([claim.text for claim in report.claims], [sentence, WINDOW])
+        self.assertTrue(all(claim.verdict == "supported" for claim in report.claims))
+
+        policy = "Storage lasts 10 days. Refund processing requires approval. Refund processing requires review."
+        claim, = check_answer(policy, "Refund processing takes 10 days.").claims
+        self.assertEqual(claim.reference_quote, "Refund processing requires approval.")
+
+    def test_cli_handles_bom_and_rejects_invalid_encoding(self):
+        with TemporaryDirectory() as folder:
+            policy = Path(folder) / "policy.txt"
+            policy.write_text(WINDOW, encoding="utf-8-sig")
+            command = [sys.executable, "checker.py", "--reference", str(policy), "--answer", "examples/mixed.txt"]
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"1. [SUPPORTED] {PARAPHRASED_WINDOW}", result.stdout)
+            policy.write_bytes(b"\xff\xff")
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Could not read reference file", result.stderr)
 
 
 if __name__ == "__main__":
