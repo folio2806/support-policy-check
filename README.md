@@ -2,6 +2,12 @@
 
 This checker compares an AI support answer with a policy document. It prints a verdict for each claim and shows the policy sentence that informed it. An optional customer question lets it flag potentially missing facts. The example policy is fictional.
 
+## Demo
+
+The first run checks a mixed answer and flags a missing receipt requirement. The second catches a change from 30 to 60 days.
+
+![Terminal demo showing a supported claim, an invented shipping label, a missing receipt requirement, and a contradicted return window](demo.gif)
+
 ## Run it
 
 From the repository root with Python 3.11 or newer:
@@ -37,7 +43,7 @@ To check other inputs, pass two UTF-8 text files and optionally a quoted questio
 | `contradiction.txt` | The claim changes the return window from 30 to 60 days. |
 | `off_topic.txt` | The claim is unsupported and shares no content words with the policy. |
 
-Run the tests with `python -m unittest -v`.
+Run the tests with `python -m unittest -v`. They exercise all five fixtures, omissions, ambiguous policy wording, changes in numbers and negation, and the CLI’s output and file errors.
 
 ## How it decides
 
